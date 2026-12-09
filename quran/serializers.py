@@ -111,7 +111,7 @@ class SurahSerializer(serializers.ModelSerializer):
             "bismillah",
             "sajdahs",
         ]
-        read_only_fields = ["creator"]
+        read_only_fields = ["creator", "number"]
 
     @extend_schema_field(SurahBismillahSerializer)
     def get_bismillah(self, instance):
@@ -147,14 +147,21 @@ class SurahSerializer(serializers.ModelSerializer):
 
     def create(self, validated_data):
         mushaf_id = validated_data.pop("mushaf_id")
-        names = validated_data.pop("names")
-        from quran.models import Mushaf
-
-        mushaf = Mushaf.objects.get(id=mushaf_id)
-        validated_data["mushaf"] = mushaf
-        validated_data["names"] = names
-        validated_data["creator"] = self.context["request"].user
-        return super().create(validated_data)
+        validated_data.pop("names", None)
+        creator = validated_data.get("creator") or self.context["request"].user
+        validated_data["creator"] = creator
+        surah = super().create(validated_data)
+        mushaf = RasmOlMushaf.objects.get(id=mushaf_id)
+        last_link = (
+            RomSurahs.objects.filter(rasm_ol_mushaf=mushaf).order_by("-order").first()
+        )
+        RomSurahs.objects.create(
+            creator=creator,
+            rasm_ol_mushaf=mushaf,
+            surah=surah,
+            order=1 if last_link is None else last_link.order + 1,
+        )
+        return surah
 
 
 class SurahInAyahSerializer(serializers.ModelSerializer):
@@ -304,28 +311,34 @@ class WordTextSerializer(serializers.ModelSerializer):
 
 
 class WordSerializer(serializers.ModelSerializer):
-    texts = WordTextSerializer(read_only=True, many=True)
+    texts = WordTextSerializer(source="word_texts", read_only=True, many=True)
 
     class Meta:
         model = Word
         fields = ["id", "ayah", "texts"]
         read_only_fields = ["creator"]
 
-    def __init__(self, no_ayah_id, **kwargs) -> None:
-        self.no_ayah_id = no_ayah_id
-        super().__init__(**kwargs)
+    def __init__(self, instance=None, data=serializers.empty, **kwargs) -> None:
+        self.no_ayah_id = kwargs.pop("no_ayah_id", False)
+        super().__init__(instance, data, **kwargs)
+        if self.no_ayah_id:
+            self.fields.pop("ayah", None)
+
+    def to_internal_value(self, data):
+        # Create accepts ayah_id; update accepts the ayah foreign key.
+        if hasattr(data, "copy"):
+            data = data.copy()
+        if data.get("ayah_id") and not data.get("ayah"):
+            if hasattr(data, "_mutable"):
+                data._mutable = True
+            data["ayah"] = data.get("ayah_id")
+        return super().to_internal_value(data)
 
     def create(self, validated_data):
-        from quran.models import Ayah
-
-        ayah_id = validated_data.pop("ayah_id")
-        ayah = Ayah.objects.get(id=ayah_id)
-        validated_data["ayah"] = ayah
-        validated_data["creator"] = self.context["request"].user
+        validated_data.pop("ayah_id", None)
+        if "creator" not in validated_data and self.context.get("request"):
+            validated_data["creator"] = self.context["request"].user
         return super().create(validated_data)
-
-    def get_texts(self, obj):
-        return obj.word_texts.all()
 
 
 class AyahSerializerView(AyahSerializer):
@@ -388,7 +401,9 @@ class LangCodeField(serializers.ChoiceField):
 
 class TranslationCreateSerializer(serializers.ModelSerializer):
     rasm_ol_mushaf_id = serializers.PrimaryKeyRelatedField(
-        source="rasm_ol_mushaf", queryset=RasmOlMushaf.objects.all()
+        source="rasm_ol_mushaf",
+        queryset=RasmOlMushaf.objects.all(),
+        write_only=True,
     )
 
     translator_id = serializers.PrimaryKeyRelatedField(
@@ -407,6 +422,27 @@ class TranslationCreateSerializer(serializers.ModelSerializer):
             "status",
         ]
         read_only_fields = ["creator", "id"]
+
+    def create(self, validated_data):
+        mushaf = validated_data.pop("rasm_ol_mushaf")
+        creator = validated_data.get("creator") or self.context["request"].user
+        validated_data["creator"] = creator
+        transmission = (
+            Transmission.objects.filter(rasm_ol_mushaf=mushaf)
+            .order_by("created_at")
+            .first()
+        )
+        if transmission is None:
+            from uuid import uuid4
+
+            transmission = Transmission.objects.create(
+                creator=creator,
+                rasm_ol_mushaf=mushaf,
+                slug=f"tr-{uuid4().hex[:12]}",
+                name=mushaf.name,
+            )
+        validated_data["transmission"] = transmission
+        return super().create(validated_data)
 
 
 class TranslationUpdateSerializer(serializers.ModelSerializer):
@@ -454,15 +490,6 @@ class TranslationSerializer(serializers.ModelSerializer):
         code = (obj.language or "").strip().lower()
         base = code.split("-")[0]
         return code in RTL_LANGUAGE_CODES or base in RTL_LANGUAGE_CODES
-
-    def to_internal_value(self, data):
-        # Extract ids for input
-        mushaf_id = data.get("mushaf_id")
-        translator_id = data.get("translator_id")
-        ret = super().to_internal_value(data)
-        ret["mushaf_id"] = mushaf_id
-        ret["translator_id"] = translator_id
-        return ret
 
     def create(self, validated_data):
         from quran.models import Mushaf
@@ -571,14 +598,28 @@ class AyahAddSerializer(serializers.Serializer):
         }
         ayah = Ayah.objects.create(**ayah_data)
 
-        # Create words from the text
+        # Create words from the text. Word text lives on WordText, which is
+        # scoped to a transmission of this surah's mushaf when one exists.
         if text:
-            # Split text into words (you might want to use a more sophisticated word splitting logic)
-            words = text.split(" ")
-            for word_text in words:
-                Word.objects.create(
-                    ayah=ayah, text=word_text, creator=self.context["request"].user
+            creator = self.context["request"].user
+            transmission = (
+                Transmission.objects.filter(
+                    rasm_ol_mushaf__rom_surahs_rasm_ol_mushaf__surah=surah
                 )
+                .distinct()
+                .first()
+            )
+            for word_text in text.split(" "):
+                if not word_text:
+                    continue
+                word = Word.objects.create(ayah=ayah, creator=creator)
+                if transmission is not None:
+                    WordText.objects.create(
+                        creator=creator,
+                        word=word,
+                        transmission=transmission,
+                        text=word_text,
+                    )
 
         # Calculate and update the length after creating words
         ayah.length = ayah.calculate_length()
@@ -647,6 +688,17 @@ class RecitationSerializer(serializers.ModelSerializer):
         recitation = super().create(validated_data)
 
         return recitation
+
+    def update(self, instance, validated_data):
+        # The write fields are raw UUIDs. Assigning them onto the FK raises
+        # ValueError unless they are resolved to model instances first.
+        if "transmission" in validated_data:
+            transmission_id = validated_data.pop("transmission")
+            validated_data["transmission"] = Transmission.objects.get(id=transmission_id)
+        if "reciter_account" in validated_data:
+            reciter_id = validated_data.pop("reciter_account")
+            validated_data["reciter_account"] = CustomUser.objects.get(id=reciter_id)
+        return super().update(instance, validated_data)
 
     def to_representation(self, instance):
         representation = super().to_representation(instance)

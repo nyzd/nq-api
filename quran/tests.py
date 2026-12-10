@@ -4,8 +4,8 @@ Anonymous clients may list and retrieve. Writes require the matching Django
 model permission (``add_*``, ``change_*``, ``delete_*``). Creator checks and
 limited-field checks stay in force on top of that permission.
 
-Cases that the viewsets do not implement are left failing. They are not
-skipped and the application code is not changed to make them pass.
+Specs can set ``after_retrieve``, ``after_create``, ``after_update``, and
+``after_partial_update`` to check the rows those writes produce.
 """
 
 import uuid
@@ -219,6 +219,75 @@ def mushaf_query(test):
     return f"?rasm_ol_mushaf={test.world.mushaf.slug}"
 
 
+def assert_surah_created(test, response):
+    surah = Surah.objects.get(pk=response.data["id"])
+    # The client sent number 99. perform_create assigns the next number.
+    test.assertNotEqual(surah.number, 99)
+    test.assertEqual(surah.number, test.world.surah.number + 1)
+    link = RomSurahs.objects.get(surah=surah)
+    test.assertEqual(link.rasm_ol_mushaf_id, test.world.mushaf.id)
+    test.assertEqual(link.creator_id, test.owner.id)
+    test.assertEqual(link.order, 2)
+    # names on create is read-only and is not written as SurahName rows.
+    test.assertFalse(surah.names.exists())
+
+
+def assert_ayah_created(test, response):
+    ayah = Ayah.objects.get(pk=response.data["id"])
+    texts = list(
+        WordText.objects.filter(word__ayah=ayah)
+        .order_by("word__created_at", "word_id")
+        .values_list("text", flat=True)
+    )
+    test.assertEqual(texts, ["created", "ayah", "text"])
+    transmissions = set(
+        WordText.objects.filter(word__ayah=ayah).values_list(
+            "transmission_id", flat=True
+        )
+    )
+    test.assertEqual(transmissions, {test.world.transmission.id})
+    # The ayah text shown by the API is the word texts joined with spaces.
+    expected_length = len(" ".join(texts))
+    test.assertEqual(ayah.length, expected_length)
+    test.assertEqual(response.data["length"], expected_length)
+
+
+def assert_word_retrieved(test, response):
+    test.assertEqual(str(response.data["ayah"]), str(test.world.word.ayah_id))
+    test.assertEqual([item["text"] for item in response.data["texts"]], ["allah"])
+
+
+def assert_word_created(test, response):
+    word = Word.objects.get(pk=response.data["id"])
+    test.assertEqual(word.ayah_id, test.world.word_ayah.id)
+    test.assertEqual(str(response.data["ayah"]), str(test.world.word_ayah.id))
+
+
+def assert_word_moved(test, response):
+    test.editable.refresh_from_db()
+    test.assertEqual(test.editable.ayah_id, test.world.ayah.id)
+
+
+def assert_translation_created(test, response):
+    translation = Translation.objects.get(pk=response.data["id"])
+    test.assertEqual(translation.transmission_id, test.world.transmission.id)
+    test.assertEqual(translation.translator_id, test.owner.id)
+
+
+def assert_translation_partial(test, response):
+    translator_id = test.editable.translator_id
+    test.editable.refresh_from_db()
+    test.assertEqual(test.editable.translator_id, translator_id)
+    test.assertEqual(test.editable.source, "Patched translation")
+
+
+def assert_recitation_updated(test, response):
+    test.editable.refresh_from_db()
+    test.assertEqual(test.editable.transmission_id, test.world.transmission.id)
+    test.assertEqual(test.editable.reciter_account_id, test.owner.id)
+    test.assertEqual(test.editable.recitation_type, "updated-type")
+
+
 SPECS = [
     {
         "class_name": "MushafWritePermissionTests",
@@ -249,11 +318,22 @@ SPECS = [
         "checks_parent_creator": True,
         "visible": lambda test: test.world.surah,
         "editable": lambda test: test.world.surah,
+        "number_is_read_only": True,
         "create_payload": lambda test: {
             "mushaf_id": str(test.world.mushaf.id),
             "rasm_ol_mushaf_id": str(test.world.mushaf.id),
             "period": "makki",
+            "number": 99,
+            "names": [
+                {
+                    "name": "Al-Fatiha",
+                    "pronunciation": "al-fatiha",
+                    "translation": "The Opening",
+                    "transliteration": "al-fatihah",
+                }
+            ],
         },
+        "after_create": assert_surah_created,
         "update_payload": lambda test, obj: {
             "mushaf_id": str(test.world.mushaf.id),
             "number": obj.number,
@@ -273,6 +353,7 @@ SPECS = [
             "surah_id": str(test.world.surah.id),
             "text": "created ayah text",
         },
+        "after_create": assert_ayah_created,
         "update_payload": lambda test, obj: {
             "number": obj.number,
             "is_bismillah": False,
@@ -291,6 +372,9 @@ SPECS = [
         "create_payload": lambda test: {"ayah_id": str(test.world.word_ayah.id)},
         "update_payload": lambda test, obj: {"ayah": str(test.world.word_ayah.id)},
         "partial_payload": lambda test, obj: {"ayah": str(test.world.ayah.id)},
+        "after_retrieve": assert_word_retrieved,
+        "after_create": assert_word_created,
+        "after_partial_update": assert_word_moved,
     },
     {
         "class_name": "TranslationWritePermissionTests",
@@ -312,6 +396,8 @@ SPECS = [
             "status": Status.DRAFT,
         },
         "partial_payload": lambda test, obj: {"source": "Patched translation"},
+        "after_create": assert_translation_created,
+        "after_partial_update": assert_translation_partial,
         "limited_fields": {"status": "published", "is_primary": True},
         "published_lock": "Published Translation cannot be edited.",
         "draft_for": draft_translation_for,
@@ -336,6 +422,7 @@ SPECS = [
             "status": Status.DRAFT,
         },
         "partial_payload": lambda test, obj: {"recitation_location": "Medina"},
+        "after_update": assert_recitation_updated,
         "limited_fields": {"status": "published"},
         "published_lock": "Published Recitation cannot be edited.",
         "draft_for": draft_recitation_for,
@@ -460,6 +547,9 @@ class WritePermissionChecks:
             str(self.visible.pk),
             response.content,
         )
+        after = self.spec.get("after_retrieve")
+        if after:
+            after(self, response)
 
     def test_anonymous_writes_are_rejected(self):
         before = self.spec["model"].objects.count()
@@ -496,6 +586,9 @@ class WritePermissionChecks:
         )
         self.assert_status(response, status.HTTP_201_CREATED, "create")
         self.assertEqual(self.spec["model"].objects.count(), before + 1)
+        after = self.spec.get("after_create")
+        if after:
+            after(self, response)
 
     def test_user_with_permission_can_update(self):
         self.owner = grant(self.owner, self.spec["perm"], "change")
@@ -506,6 +599,9 @@ class WritePermissionChecks:
             format="json",
         )
         self.assert_status(response, status.HTTP_200_OK, "update")
+        after = self.spec.get("after_update")
+        if after:
+            after(self, response)
 
     def test_user_with_permission_can_partial_update(self):
         self.owner = grant(self.owner, self.spec["perm"], "change")
@@ -516,6 +612,9 @@ class WritePermissionChecks:
             format="json",
         )
         self.assert_status(response, status.HTTP_200_OK, "partial_update")
+        after = self.spec.get("after_partial_update")
+        if after:
+            after(self, response)
 
     def test_user_with_permission_can_delete(self):
         self.owner = grant(self.owner, self.spec["perm"], "delete")
@@ -603,8 +702,27 @@ class WritePermissionChecks:
             format="json",
         )
         self.assert_status(response, status.HTTP_200_OK, "partial_update")
+        translator_id = getattr(obj, "translator_id", None)
         obj.refresh_from_db()
         self.assertEqual(obj.status, Status.PUBLISHED)
+        if translator_id is not None:
+            self.assertEqual(obj.translator_id, translator_id)
+
+    def test_client_supplied_surah_number_is_ignored(self):
+        if not self.spec.get("number_is_read_only"):
+            self.skipTest("number is writable on this viewset")
+        self.owner = grant(self.owner, self.spec["perm"], "change")
+        self.auth(self.owner)
+        original = self.editable.number
+        response = self.client.patch(
+            self.detail(self.editable),
+            {"number": original + 40, "period": "madani"},
+            format="json",
+        )
+        self.assert_status(response, status.HTTP_200_OK, "partial_update")
+        self.editable.refresh_from_db()
+        self.assertEqual(self.editable.number, original)
+        self.assertEqual(self.editable.period, "madani")
 
 
 def _build_test_case(spec):

@@ -105,6 +105,9 @@ class NotificationViewSet(viewsets.ModelViewSet):
             return queryset.none()
         return queryset.filter(user=user)
 
+    def perform_create(self, serializer) -> None:
+        serializer.save(user=self.request.user)
+
     def get_permissions(self) -> list[DjangoModelPermissions] | list[IsAuthenticated]:
         if self.action == "me":
             return [IsAuthenticated()]

@@ -112,7 +112,15 @@ class NotificationViewSet(viewsets.ModelViewSet):
     @extend_schema(
         summary="Mark notifications as viewed",
         description="Marks all notifications with status 'got_notification' as 'viewed_notification' for the current user.",
-        responses={200: OpenApiTypes.OBJECT},
+        responses={
+            200: inline_serializer(
+                name="NotificationViewedResponse",
+                fields={
+                    "detail": serializers.CharField(),
+                    "updated": serializers.IntegerField(),
+                },
+            )
+        },
     )
     @action(detail=False, methods=["get"])
     def viewed(self, request) -> Response:
@@ -137,9 +145,18 @@ class NotificationViewSet(viewsets.ModelViewSet):
             )
         ],
         responses={
-            200: OpenApiTypes.OBJECT,
-            400: OpenApiTypes.OBJECT,
-            404: OpenApiTypes.OBJECT,
+            200: inline_serializer(
+                name="NotificationOpenedResponse",
+                fields={"detail": serializers.CharField()},
+            ),
+            400: inline_serializer(
+                name="NotificationOpenedError",
+                fields={"detail": serializers.CharField()},
+            ),
+            404: inline_serializer(
+                name="NotificationOpenedMissing",
+                fields={"detail": serializers.CharField()},
+            ),
         },
     )
     @action(detail=False, methods=["get"])

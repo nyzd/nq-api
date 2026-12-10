@@ -81,7 +81,7 @@ class SurahNameWithIdSerializer(SurahNameSerializer):
 
 class SurahBismillahSerializer(serializers.Serializer):
     is_ayah = serializers.BooleanField()
-    text = serializers.CharField()
+    text = serializers.CharField(allow_null=True)
 
 
 class SurahSajdahSerializer(serializers.Serializer):
@@ -113,7 +113,7 @@ class SurahSerializer(serializers.ModelSerializer):
         ]
         read_only_fields = ["creator", "number"]
 
-    @extend_schema_field(SurahBismillahSerializer)
+    @extend_schema_field(SurahBismillahSerializer(allow_null=True))
     def get_bismillah(self, instance):
         if not instance.has_bismillah:
             return None
@@ -123,6 +123,7 @@ class SurahSerializer(serializers.ModelSerializer):
         is_ayah = first_ayah.is_bismillah if first_ayah else False
         return {"is_ayah": is_ayah, "text": text}
 
+    @extend_schema_field(serializers.IntegerField())
     def get_number_of_ayahs(self, instance):
         return instance.ayahs.count()
 
@@ -173,6 +174,52 @@ class SurahInAyahSerializer(serializers.ModelSerializer):
         read_only_fields = ["creator"]
 
 
+class AyahCountedBreakerSerializer(serializers.Serializer):
+    name = serializers.CharField()
+    number = serializers.IntegerField()
+
+
+class AyahWordBreakerSerializer(serializers.Serializer):
+    name = serializers.CharField()
+
+
+class AyahWordTextSerializer(serializers.Serializer):
+    id = serializers.UUIDField()
+    text = serializers.CharField(allow_blank=True)
+    breakers = AyahWordBreakerSerializer(many=True, required=False)
+
+
+# `text` is a string when text_format=text and an array of words when text_format=word.
+AYAH_TEXT_SCHEMA = {
+    "oneOf": [
+        {
+            "type": "string",
+            "description": "Joined ayah text. Returned when text_format is 'text' (the default).",
+        },
+        {
+            "type": "array",
+            "description": "Per-word text. Returned when text_format is 'word'.",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "string", "format": "uuid"},
+                    "text": {"type": "string"},
+                    "breakers": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {"name": {"type": "string"}},
+                            "required": ["name"],
+                        },
+                    },
+                },
+                "required": ["id", "text"],
+            },
+        },
+    ]
+}
+
+
 class AyahSerializer(serializers.ModelSerializer):
     text = serializers.SerializerMethodField()
     breakers = serializers.SerializerMethodField()
@@ -205,37 +252,35 @@ class AyahSerializer(serializers.ModelSerializer):
 
         return None
 
+    @extend_schema_field(serializers.IntegerField())
     def get_surah_number(self, instance):
         return instance.surah.number
 
+    def _word_surface(self, word) -> str:
+        texts = list(word.word_texts.all())
+        if not texts:
+            return ""
+        return texts[0].text
+
+    @extend_schema_field(AYAH_TEXT_SCHEMA)
     def get_text(self, instance):
         words = list(instance.words.all().order_by("id"))
         if not words:
             return [] if self.context.get("text_format") == "word" else ""
 
         if self.context.get("text_format") == "word":
-            # Get all word breakers for these words
-            word_ids = [word.id for word in words]
-            word_breakers = WordBreaker.objects.filter(word_id__in=word_ids)
-
-            # Group breakers by word_id
-            breakers_by_word = {}
-            for breaker in word_breakers:
-                if breaker.word_id not in breakers_by_word:
-                    breakers_by_word[breaker.word_id] = []
-                breakers_by_word[breaker.word_id].append({"name": breaker.name})
-
-            # Return words with their breakers (only if they have any)
             result = []
             for word in words:
-                word_data = {"id": word.id, "text": word.text}
-                if word.id in breakers_by_word:
-                    word_data["breakers"] = breakers_by_word[word.id]
+                word_data = {"id": word.id, "text": self._word_surface(word)}
+                breakers = [{"name": breaker.type} for breaker in word.breakers.all()]
+                if breakers:
+                    word_data["breakers"] = breakers
                 result.append(word_data)
             return result
 
-        return " ".join(word.word_texts.first().text for word in words)
+        return " ".join(self._word_surface(word) for word in words)
 
+    @extend_schema_field(AyahCountedBreakerSerializer(many=True, allow_null=True))
     def get_breakers(self, instance):
         breakers = instance.breakers.all()
         if not breakers.exists():
@@ -278,24 +323,14 @@ class AyahSerializer(serializers.ModelSerializer):
 
     def to_representation(self, instance):
         representation = super().to_representation(instance)
-        # Remove null fields safely
-        for field in ["breakers", "sajdah", "bismillah", "surah"]:
-            if field in representation and representation[field] is None:
-                representation.pop(field)
-            # Move bismillah into surah for the first ayah
-            if (
-                instance.number == 1
-                and "bismillah" in representation
-                and "surah" in representation
-            ):
-                if representation["surah"] is not None:
-                    # If surah is a dict, add bismillah to it
-                    if isinstance(representation["surah"], dict):
-                        representation["surah"]["bismillah"] = representation[
-                            "bismillah"
-                        ]
-                    # Remove bismillah from top level
-                    representation.pop("bismillah", None)
+        # bismillah is not an ayah field today. If a caller added it, fold it
+        # into the embedded surah for ayah 1 and do not also leave it on top.
+        if (
+            instance.number == 1
+            and representation.get("bismillah") is not None
+            and isinstance(representation.get("surah"), dict)
+        ):
+            representation["surah"]["bismillah"] = representation.pop("bismillah")
         return representation
 
     def create(self, validated_data):
@@ -311,34 +346,41 @@ class WordTextSerializer(serializers.ModelSerializer):
 
 
 class WordSerializer(serializers.ModelSerializer):
+    # Public name stays ``texts``. The related manager on Word is ``word_texts``.
     texts = WordTextSerializer(source="word_texts", read_only=True, many=True)
+    ayah = serializers.PrimaryKeyRelatedField(
+        queryset=Ayah.objects.all(), required=False
+    )
+    ayah_id = serializers.UUIDField(write_only=True, required=False)
 
     class Meta:
         model = Word
-        fields = ["id", "ayah", "texts"]
+        fields = ["id", "ayah", "ayah_id", "texts"]
         read_only_fields = ["creator"]
 
-    def __init__(self, instance=None, data=serializers.empty, **kwargs) -> None:
-        self.no_ayah_id = kwargs.pop("no_ayah_id", False)
-        super().__init__(instance, data, **kwargs)
-        if self.no_ayah_id:
+    def __init__(self, *args, **kwargs) -> None:
+        # Nested under an ayah, the parent id is redundant. Callers pass
+        # no_ayah_id=True (see AyahSerializerView.words). The instance stays
+        # in *args so retrieve and update do not fall through to create().
+        no_ayah_id = kwargs.pop("no_ayah_id", False)
+        super().__init__(*args, **kwargs)
+        if no_ayah_id:
             self.fields.pop("ayah", None)
+            self.fields.pop("ayah_id", None)
 
-    def to_internal_value(self, data):
-        # Create accepts ayah_id; update accepts the ayah foreign key.
-        if hasattr(data, "copy"):
-            data = data.copy()
-        if data.get("ayah_id") and not data.get("ayah"):
-            if hasattr(data, "_mutable"):
-                data._mutable = True
-            data["ayah"] = data.get("ayah_id")
-        return super().to_internal_value(data)
-
-    def create(self, validated_data):
-        validated_data.pop("ayah_id", None)
-        if "creator" not in validated_data and self.context.get("request"):
-            validated_data["creator"] = self.context["request"].user
-        return super().create(validated_data)
+    def validate(self, attrs):
+        ayah = attrs.get("ayah")
+        ayah_id = attrs.pop("ayah_id", None)
+        if ayah is None and ayah_id is not None:
+            try:
+                attrs["ayah"] = Ayah.objects.get(pk=ayah_id)
+            except Ayah.DoesNotExist:
+                raise serializers.ValidationError({"ayah_id": "Ayah not found."})
+        if self.instance is None and attrs.get("ayah") is None:
+            raise serializers.ValidationError(
+                {"ayah": "This field is required (or provide ayah_id)."}
+            )
+        return attrs
 
 
 class AyahSerializerView(AyahSerializer):
@@ -349,6 +391,7 @@ class AyahSerializerView(AyahSerializer):
     class Meta(AyahSerializer.Meta):
         fields = AyahSerializer.Meta.fields + ["surah", "rasm_ol_mushaf", "words"]
 
+    @extend_schema_field(MushafSerializer(allow_null=True))
     def get_rasm_ol_mushaf(self, instance) -> ReturnDict | None:
         mappings = RomSurahs.objects.filter(surah=instance.surah)
         mushaf_slug = self.context.get("rasm_ol_mushaf")
@@ -383,6 +426,7 @@ class AyahTranslationNestedSerializer(serializers.ModelSerializer):
         fields = ["ayah_id", "text", "bismillah"]
         read_only_fields = ["creator"]
 
+    @extend_schema_field(serializers.CharField(allow_null=True))
     def get_bismillah(self, obj):
         # Only include bismillah for the first ayah in the surah (ayah number 1)
         if hasattr(obj, "ayah") and getattr(obj.ayah, "number", None) == 1:
@@ -511,6 +555,28 @@ class TranslationSerializer(serializers.ModelSerializer):
         return rep
 
 
+class AyahTranslationUpsertSerializer(serializers.Serializer):
+    """Body for creating or updating one ayah translation.
+
+    The translation id and ayah id come from the URL. ``bismillah`` is the
+    translated bismillah text, not a boolean.
+    """
+
+    text = serializers.CharField()
+    bismillah = serializers.CharField(
+        required=False, allow_null=True, allow_blank=True
+    )
+
+
+class AyahTranslationDetailSerializer(serializers.ModelSerializer):
+    ayah_id = serializers.UUIDField(source="ayah.id", read_only=True)
+
+    class Meta:
+        model = AyahTranslation
+        fields = ["id", "ayah_id", "text", "bismillah"]
+        read_only_fields = ["id", "ayah_id"]
+
+
 class AyahTranslationSerializer(serializers.ModelSerializer):
     translation_id = serializers.UUIDField(write_only=True)
     ayah_id = serializers.UUIDField(write_only=True)
@@ -633,6 +699,9 @@ class RecitationSerializer(serializers.ModelSerializer):
     reciter_account = serializers.UUIDField(write_only=True)
     track_count = serializers.SerializerMethodField(read_only=True)
     total_duration = serializers.SerializerMethodField(read_only=True)
+    reciter_account_id = serializers.SerializerMethodField(read_only=True)
+    mushaf_id = serializers.SerializerMethodField(read_only=True)
+    recitation_surahs = serializers.SerializerMethodField(read_only=True)
 
     class Meta:
         model = Recitation
@@ -649,8 +718,11 @@ class RecitationSerializer(serializers.ModelSerializer):
             "is_primary",
             "created_at",
             "updated_at",
+            "reciter_account_id",
+            "mushaf_id",
+            "recitation_surahs",
         ]
-        read_only_fields = ["creator", "get_mushaf_id"]
+        read_only_fields = ["creator"]
 
     def get_track_count(self, obj) -> int:
         return len(list(obj.recitation_surahs.all()))
@@ -661,76 +733,65 @@ class RecitationSerializer(serializers.ModelSerializer):
     def get_reciter_account(self, obj) -> str | None:
         return str(obj.reciter_account.id) if obj.reciter_account else None
 
+    @extend_schema_field(serializers.DurationField())
     def get_total_duration(self, obj):
         return sum(
-            list(map(lambda x: x.duration, obj.recitation_surahs.all())), timedelta()
+            (track.duration for track in obj.recitation_surahs.all()), timedelta()
         )
 
-    def create(self, validated_data):
-        from quran.models import Transmission, RecitationSurah
-        from account.models import CustomUser
+    @extend_schema_field(serializers.UUIDField(allow_null=True))
+    def get_reciter_account_id(self, obj):
+        reciter = getattr(obj, "reciter_account", None)
+        return reciter.id if reciter else None
 
-        transmission_id = validated_data.pop("transmission")
+    @extend_schema_field(serializers.UUIDField(allow_null=True))
+    def get_mushaf_id(self, obj):
+        transmission = getattr(obj, "transmission", None)
+        if transmission is None:
+            return None
+        return transmission.rasm_ol_mushaf_id
 
-        tr = Transmission.objects.get(id=transmission_id)
-
-        validated_data["transmission"] = tr
-        # Use the requesting user as the reciter by default (can be adjusted later via recitation_surah upload).
-        reciter_account_id = validated_data.pop("reciter_account")
-        try:
-            reciter_user = CustomUser.objects.get(id=reciter_account_id)
-        except CustomUser.DoesNotExist:
-            raise serializers.ValidationError({"reciter_account_id": "User not found"})
-        validated_data["reciter_account"] = reciter_user
-        # Initial RecitationSurah association is created via dedicated endpoints (e.g., upload).
-        validated_data["creator"] = self.context["request"].user
-        # Remove word_timestamps handling – they will be provided via the upload endpoint
-        recitation = super().create(validated_data)
-
-        return recitation
-
-    def update(self, instance, validated_data):
-        # The write fields are raw UUIDs. Assigning them onto the FK raises
-        # ValueError unless they are resolved to model instances first.
-        if "transmission" in validated_data:
-            transmission_id = validated_data.pop("transmission")
-            validated_data["transmission"] = Transmission.objects.get(id=transmission_id)
-        if "reciter_account" in validated_data:
-            reciter_id = validated_data.pop("reciter_account")
-            validated_data["reciter_account"] = CustomUser.objects.get(id=reciter_id)
-        return super().update(instance, validated_data)
-
-    def to_representation(self, instance):
-        representation = super().to_representation(instance)
-        # Remove write-only fields from output
-        representation.pop("mushaf_id", None)
-        # Echo back the reciter_account_id for client convenience
-        representation["reciter_account_id"] = (
-            str(instance.reciter_account.id)
-            if getattr(instance, "reciter_account", None)
-            else None
-        )
-        # Always show ids using the read-only methods
-        representation["mushaf_id"] = representation.pop("get_mushaf_id", None)
-        # Remove reciter_account (int id) from output if present
-        representation.pop("reciter_account", None)
-
-        # Add recitation_surahs with file_url for each (filtered by surah_id on retrieve when provided)
-        from quran.models import RecitationSurah
-
-        recitation_surahs = RecitationSurah.objects.filter(recitation=instance)
+    def get_recitation_surahs(self, obj):
+        recitation_surahs = obj.recitation_surahs.all()
         request = self.context.get("request")
         view = self.context.get("view")
-        if request and view and view.action == "retrieve":
+        if request and view and getattr(view, "action", None) == "retrieve":
             surah_id = request.query_params.get("surah_id")
             if surah_id:
                 recitation_surahs = recitation_surahs.filter(surah__id=surah_id)
-        representation["recitation_surahs"] = RecitationSurahSerializer(
+        return RecitationSurahSerializer(
             recitation_surahs, many=True, context=self.context
         ).data
 
-        # No timestamps are returned at the recitation level; they are exposed via track endpoints only.
-        return representation
+    def _resolve_relations(self, validated_data):
+        from account.models import CustomUser
+
+        transmission_id = validated_data.get("transmission")
+        if transmission_id is not None and not isinstance(transmission_id, Transmission):
+            validated_data["transmission"] = Transmission.objects.get(id=transmission_id)
+        reciter_account_id = validated_data.get("reciter_account")
+        if reciter_account_id is not None and not isinstance(
+            reciter_account_id, CustomUser
+        ):
+            try:
+                validated_data["reciter_account"] = CustomUser.objects.get(
+                    id=reciter_account_id
+                )
+            except CustomUser.DoesNotExist:
+                raise serializers.ValidationError(
+                    {"reciter_account": "User not found"}
+                )
+        return validated_data
+
+    def create(self, validated_data):
+        validated_data = self._resolve_relations(validated_data)
+        # Initial RecitationSurah association is created via dedicated endpoints (e.g., upload).
+        validated_data["creator"] = self.context["request"].user
+        return super().create(validated_data)
+
+    def update(self, instance, validated_data):
+        validated_data = self._resolve_relations(validated_data)
+        return super().update(instance, validated_data)
 
 
 class TranslatorDetailSerializer(serializers.Serializer):
@@ -782,6 +843,12 @@ class TranslationListSerializer(serializers.ModelSerializer):
         return code in RTL_LANGUAGE_CODES or base in RTL_LANGUAGE_CODES
 
 
+class WordTimestampSerializer(serializers.Serializer):
+    start = serializers.CharField()
+    end = serializers.CharField(allow_null=True)
+    word_id = serializers.UUIDField(allow_null=True)
+
+
 class RecitationSurahSerializer(serializers.ModelSerializer):
     file_url = serializers.SerializerMethodField()
     surah_id = serializers.SerializerMethodField()
@@ -790,13 +857,21 @@ class RecitationSurahSerializer(serializers.ModelSerializer):
         model = RecitationSurah
         fields = ["id", "surah_id", "file_url", "duration"]
 
+    @extend_schema_field(serializers.CharField(allow_null=True))
     def get_file_url(self, obj):
         if obj.file and hasattr(obj.file, "get_absolute_url"):
             return obj.file.get_absolute_url()
         return None
 
+    @extend_schema_field(serializers.UUIDField(allow_null=True))
     def get_surah_id(self, obj) -> str | None:
         return str(obj.surah.id) if obj.surah else None
+
+
+# Declared after RecitationSurahSerializer exists.
+RecitationSerializer.get_recitation_surahs = extend_schema_field(
+    RecitationSurahSerializer(many=True)
+)(RecitationSerializer.get_recitation_surahs)
 
 
 class TrackDetailSerializer(serializers.ModelSerializer):
@@ -828,14 +903,17 @@ class TrackDetailSerializer(serializers.ModelSerializer):
             "updated_at",
         ]
 
+    @extend_schema_field(serializers.CharField(allow_null=True))
     def get_file_url(self, obj):
         if obj.file and hasattr(obj.file, "get_absolute_url"):
             return obj.file.get_absolute_url()
         return None
 
+    @extend_schema_field(serializers.UUIDField(allow_null=True))
     def get_surah_id(self, obj) -> str | None:
         return str(obj.surah.id) if obj.surah else None
 
+    @extend_schema_field(WordTimestampSerializer(many=True))
     def get_words_timestamps(self, obj):
         """Return word-level timestamps for this track."""
         from quran.models import RecitationSurahTimestamp
@@ -862,6 +940,7 @@ class TrackDetailSerializer(serializers.ModelSerializer):
             )
         return result
 
+    @extend_schema_field(serializers.ListField(child=serializers.CharField()))
     def get_ayahs_timestamps(self, obj):
         """Return ayah start times for this track."""
         from quran.models import RecitationSurahTimestamp, Ayah
@@ -892,7 +971,7 @@ class TrackDetailSerializer(serializers.ModelSerializer):
 # Recitation list serializer (no recitation_surahs)
 class RecitationListSerializer(serializers.ModelSerializer):
     reciter = serializers.SerializerMethodField()
-    mushaf_id = serializers.UUIDField(source="mushaf.id", read_only=True)
+    mushaf_id = serializers.SerializerMethodField()
     track_count = serializers.SerializerMethodField()
 
     class Meta:
@@ -912,6 +991,13 @@ class RecitationListSerializer(serializers.ModelSerializer):
 
     def get_track_count(self, obj) -> int:
         return len(list(obj.recitation_surahs.all()))
+
+    @extend_schema_field(serializers.UUIDField(allow_null=True))
+    def get_mushaf_id(self, obj):
+        transmission = getattr(obj, "transmission", None)
+        if transmission is None:
+            return None
+        return transmission.rasm_ol_mushaf_id
 
     @extend_schema_field(ReciterDetailSerializer(allow_null=True))
     def get_reciter(self, obj):
@@ -985,6 +1071,11 @@ class WordBreakerDetailResponseSerializer(serializers.Serializer):
     type = serializers.CharField(help_text="Breaker type (always 'line')")
 
 
+class ProvenanceAccountSerializer(serializers.Serializer):
+    id = serializers.UUIDField()
+    display_name = serializers.CharField(allow_null=True, allow_blank=True)
+
+
 class ProvenanceSerializer(serializers.ModelSerializer):
     recipient = serializers.SerializerMethodField()
     account = serializers.SerializerMethodField()
@@ -999,6 +1090,7 @@ class ProvenanceSerializer(serializers.ModelSerializer):
             return ProvenanceChildSerializer(obj.child_provenance).data
         return None
 
+    @extend_schema_field(ProvenanceAccountSerializer(allow_null=True))
     def get_account(self, obj):
         if not obj.account:
             return None

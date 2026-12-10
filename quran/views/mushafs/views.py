@@ -5,7 +5,12 @@ from django.db.models import Q
 from rest_framework.decorators import action
 from rest_framework.parsers import MultiPartParser, FormParser
 from rest_framework.exceptions import NotFound
-from drf_spectacular.utils import extend_schema, extend_schema_view
+from drf_spectacular.utils import (
+    OpenApiParameter,
+    OpenApiTypes,
+    extend_schema,
+    extend_schema_view,
+)
 from core import permissions as core_permissions
 from core.pagination import CustomLimitOffsetPagination
 from core.utils import validate_uuid
@@ -186,18 +191,46 @@ class MushafViewSet(viewsets.ModelViewSet):
         methods=["GET"],
         summary="Retrieve a transmission for this Mushaf",
         request=None,
+        parameters=[
+            OpenApiParameter(
+                name="transmission_id",
+                type=OpenApiTypes.UUID,
+                location=OpenApiParameter.PATH,
+                required=True,
+                description="id of the transmission.",
+            )
+        ],
         responses={200: TransmissionSerializer},
     )
     @extend_schema(
         methods=["POST"],
+        operation_id="mushafs_transmissions_create_2",
         summary="Create a transmission for this Mushaf",
         request=TransmissionSerializer,
+        parameters=[
+            OpenApiParameter(
+                name="transmission_id",
+                type=OpenApiTypes.UUID,
+                location=OpenApiParameter.PATH,
+                required=True,
+                description="id of the transmission.",
+            )
+        ],
         responses={200: TransmissionSerializer},
     )
     @extend_schema(
         methods=["DELETE"],
         summary="Delete a transmission for this Mushaf",
         request=None,
+        parameters=[
+            OpenApiParameter(
+                name="transmission_id",
+                type=OpenApiTypes.UUID,
+                location=OpenApiParameter.PATH,
+                required=True,
+                description="id of the transmission.",
+            )
+        ],
         responses={
             200: {
                 "type": "object",

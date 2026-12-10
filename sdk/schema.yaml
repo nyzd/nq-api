@@ -4630,8 +4630,7 @@ components:
           readOnly: true
         number:
           type: integer
-          maximum: 2147483647
-          minimum: -2147483648
+          readOnly: true
         period:
           enum:
           - makki
@@ -5267,8 +5266,7 @@ components:
           readOnly: true
         number:
           type: integer
-          maximum: 2147483647
-          minimum: -2147483648
+          readOnly: true
         period:
           enum:
           - makki
@@ -5334,8 +5332,7 @@ components:
           readOnly: true
         number:
           type: integer
-          maximum: 2147483647
-          minimum: -2147483648
+          readOnly: true
         period:
           enum:
           - makki
@@ -5783,6 +5780,7 @@ components:
         rasm_ol_mushaf_id:
           type: string
           format: uuid
+          writeOnly: true
         translator_id:
           type: string
           format: uuid

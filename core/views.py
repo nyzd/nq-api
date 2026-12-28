@@ -1,6 +1,7 @@
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.permissions import DjangoModelPermissions
 from django.http import HttpResponse
+from django.core.exceptions import ValidationError as DjangoValidationError
 from rest_framework import viewsets, permissions
 from .models import Request, Notification
 from .serializers import (
@@ -193,6 +194,8 @@ class NotificationViewSet(viewsets.ModelViewSet):
             return Response({"detail": "Notification id is required."}, status=400)
         try:
             notification = Notification.objects.get(user=request.user, id=id)
+        except (DjangoValidationError, ValueError, TypeError):
+            return Response({"detail": "Invalid notification id."}, status=400)
         except Notification.DoesNotExist:
             return Response({"detail": "Notification not found."}, status=404)
         notification.status = Notification.STATUS_OPENED

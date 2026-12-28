@@ -6,6 +6,14 @@ from account.models import CustomUser, UserName
 from django.utils.crypto import get_random_string
 
 
+def _demote_other_primary_names(instance: UserName) -> None:
+    """Keep at most one primary name per user."""
+    if instance.is_primary:
+        UserName.objects.filter(user=instance.user, is_primary=True).exclude(
+            pk=instance.pk
+        ).update(is_primary=False)
+
+
 class UserNameSerializer(serializers.ModelSerializer):
     class Meta:
         model = UserName
@@ -16,6 +24,11 @@ class UserNameSerializer(serializers.ModelSerializer):
             "text",
             "is_primary",
         ]
+
+    def update(self, instance, validated_data):
+        instance = super().update(instance, validated_data)
+        _demote_other_primary_names(instance)
+        return instance
 
 
 class UserSerializer(serializers.ModelSerializer):
@@ -46,7 +59,11 @@ class UserSerializer(serializers.ModelSerializer):
         }
 
     def validate(self, attrs):
-        if attrs["password"] != attrs["password2"]:
+        password = attrs.get("password")
+        password2 = attrs.get("password2")
+        if password is None and password2 is None:
+            return attrs
+        if password != password2:
             raise serializers.ValidationError(
                 {"password": "Password fields didn't match."}
             )
@@ -65,6 +82,15 @@ class UserSerializer(serializers.ModelSerializer):
                 validated_data["username"] = username
                 return CustomUser.objects.create_user(**validated_data)
             digits += 1
+
+    def update(self, instance, validated_data):
+        validated_data.pop("password2", None)
+        password = validated_data.pop("password", None)
+        instance = super().update(instance, validated_data)
+        if password:
+            instance.set_password(password)
+            instance.save(update_fields=["password"])
+        return instance
 
 
 class GroupSerializer(serializers.HyperlinkedModelSerializer):
@@ -112,6 +138,7 @@ class ProfileSerializer(UserSerializer):
             "is_dead",
         ]
         extra_kwargs = {
+            "username": {"required": False},
             "display_name": {"required": False},
             "password": {"required": False},
             "password2": {"required": False},
@@ -136,22 +163,18 @@ class ProfileSerializer(UserSerializer):
 
 
 class UserNameCreateSerializer(UserNameSerializer):
-    phrase_id = serializers.UUIDField(write_only=True)
-
     class Meta:
         model = UserName
         fields = [
             "id",
             "language",
-            "phrase_id",
             "type",
             "text",
             "is_primary",
         ]
 
     def create(self, validated_data):
-        phrase_id = validated_data.pop("phrase_id")
-        phrase = Phrase.objects.get(id=phrase_id)
-        validated_data["phrase"] = phrase
         validated_data["user"] = self.context["user"]
-        return super().create(validated_data)
+        instance = super().create(validated_data)
+        _demote_other_primary_names(instance)
+        return instance
